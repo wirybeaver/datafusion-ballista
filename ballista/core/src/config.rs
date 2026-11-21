@@ -1138,6 +1138,21 @@ impl BallistaConfig {
         self.get_bool_setting(BALLISTA_STORAGE_PARTITION_JOIN)
     }
 
+    /// Why the requested storage join cannot run in this planning mode.
+    pub fn storage_join_fallback(
+        &self,
+    ) -> std::result::Result<Option<&'static str>, DataFusionError> {
+        Ok(if self.execution_mode()? == ExecutionMode::Pipelined {
+            Some("pipelined execution uses the static planner")
+        } else if !self.adaptive_query_planner_enabled() {
+            Some("adaptive planner disabled")
+        } else if !self.adaptive_join_enabled() {
+            Some("adaptive join selection disabled")
+        } else {
+            None
+        })
+    }
+
     /// Whether scan files are pruned by statistics during planning and the
     /// surviving files are spread evenly over the scan's file groups.
     pub fn balance_scan_file_groups_enabled(&self) -> bool {
