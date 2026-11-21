@@ -18,14 +18,22 @@
 //! Align provider-owned file groups before AQE creates exchanges.
 
 use crate::state::aqe::execution_plan::{DynamicJoinSelectionExec, JoinSelectionAction};
+use crate::state::task_builder::grouped_scan_builder;
 use ballista_core::config::BallistaConfig;
-use ballista_core::storage_partitioning::iceberg_bucket_count;
-use datafusion::common::{JoinType, Result};
-use datafusion::physical_expr::GroupedPartitioning;
-use datafusion::physical_plan::{ExecutionPlanProperties, Partitioning};
-use datafusion::physical_plan::{
-    StatisticsArgs, joins::PartitionMode, statistics::StatisticsContext,
+use ballista_core::storage_partitioning::{
+    bucket_group_id, iceberg_bucket_spec, with_group_statistics,
 };
+use datafusion::common::{JoinType, Result};
+use datafusion::datasource::{
+    physical_plan::{FileGroup, FileScanConfig},
+    source::DataSourceExec,
+};
+use datafusion::physical_expr::GroupedPartitioning;
+use datafusion::physical_plan::{
+    ExecutionPlan, ExecutionPlanProperties, Partitioning, StatisticsArgs,
+    joins::PartitionMode, replace_children_if_necessary, statistics::StatisticsContext,
+};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Query-local decisions collected only while planning EXPLAIN. Recording at
@@ -51,7 +59,7 @@ impl StorageJoinDiagnostics {
                 grouping.scheme(),
                 grouping.group_ids().len()
             ));
-            if let Some(buckets) = iceberg_bucket_count(grouping.scheme()) {
+            if let Some((_, buckets)) = iceberg_bucket_spec(grouping.scheme()) {
                 decision.push_str(&format!(", effective_buckets={buckets}"));
             }
         }
@@ -105,16 +113,126 @@ pub(crate) fn try_storage_join(
     if !keys_match {
         return unchanged("fallback: join keys do not match storage keys");
     }
-    if !left.compatible_layout(right) {
-        return unchanged("fallback: storage layouts differ");
+    let budget = config.hash_join_max_build_partition_bytes();
+    if left.compatible_layout(right) {
+        record("selected: compatible storage groups", Some(left));
+        return grouped_join(join, build_is_right, budget).map(Some);
     }
-    record("selected: compatible storage groups", Some(left));
+    let (Some((prefix_left, left_buckets)), Some((prefix_right, right_buckets))) = (
+        iceberg_bucket_spec(left.scheme()),
+        iceberg_bucket_spec(right.scheme()),
+    ) else {
+        return unchanged("fallback: no compatible transform adapter");
+    };
+    let target = left_buckets.min(right_buckets);
+    if prefix_left != prefix_right {
+        return unchanged("fallback: incompatible bucket schemes");
+    }
+    if !left_buckets.max(right_buckets).is_multiple_of(target) {
+        return unchanged("fallback: non-divisor bucket counts");
+    }
+    if left_buckets != right_buckets && !config.storage_partition_join_divisor_enabled() {
+        return unchanged("policy: divisor alignment disabled");
+    }
+    if left_buckets != right_buckets
+        && (target as usize) < config.storage_partition_join_min_buckets()
+    {
+        return unchanged(&format!(
+            "policy: effective_buckets={target} below minimum_buckets={}",
+            config.storage_partition_join_min_buckets()
+        ));
+    }
+    let scheme = if left_buckets == target {
+        left.scheme()
+    } else {
+        right.scheme()
+    };
+    let mut slots = BTreeMap::new();
+    for id in left.group_ids().iter().chain(right.group_ids()) {
+        slots.insert(normalized_id(id, target)?, 0);
+    }
+    for (index, slot) in slots.values_mut().enumerate() {
+        *slot = index;
+    }
+    let Some(new_left) = regroup(&join.left, scheme, &slots, target)? else {
+        return unchanged("fallback: left input cannot be regrouped");
+    };
+    let Some(new_right) = regroup(&join.right, scheme, &slots, target)? else {
+        return unchanged("fallback: right input cannot be regrouped");
+    };
+    if let Partitioning::Grouped(grouping) = new_left.output_partitioning() {
+        record(
+            &format!("selected: aligned {left_buckets}/{right_buckets} buckets"),
+            Some(grouping),
+        );
+    }
     grouped_join(
-        join,
+        &join.with_inputs(new_left, new_right),
         build_is_right,
-        config.hash_join_max_build_partition_bytes(),
+        budget,
     )
     .map(Some)
+}
+
+fn normalized_id(id: &[u8], buckets: u32) -> Result<Option<u32>> {
+    if id.is_empty() {
+        return Ok(None);
+    }
+    let bytes = id.try_into().map_err(|_| {
+        datafusion::common::plan_datafusion_err!("Invalid Iceberg bucket group label")
+    })?;
+    Ok(Some(u32::from_be_bytes(bytes) % buckets))
+}
+
+fn regroup(
+    plan: &Arc<dyn ExecutionPlan>,
+    scheme: &str,
+    slots: &BTreeMap<Option<u32>, usize>,
+    buckets: u32,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    if let Some(scan) = plan.downcast_ref::<DataSourceExec>() {
+        let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>() else {
+            return Ok(None);
+        };
+        let Some(Partitioning::Grouped(grouped)) = &config.output_partitioning else {
+            return Ok(None);
+        };
+        if config.limit.is_some() {
+            return Ok(None);
+        }
+        let mut files = vec![FileGroup::default(); slots.len()];
+        for (id, group) in grouped.group_ids().iter().zip(&config.file_groups) {
+            let index = slots[&normalized_id(id, buckets)?];
+            for file in group.iter() {
+                files[index].push(file.clone());
+            }
+        }
+        let files = with_group_statistics(
+            files,
+            config.file_source().table_schema().table_schema(),
+        );
+        let partitioning = Partitioning::Grouped(GroupedPartitioning::try_new(
+            grouped.keys().to_vec(),
+            scheme.to_owned(),
+            slots.keys().copied().map(bucket_group_id).collect(),
+        )?);
+        // Concatenating source groups does not preserve cross-file ordering.
+        let config = grouped_scan_builder(config, partitioning)
+            .with_file_groups(files)
+            .with_statistics(config.statistics())
+            .build();
+        return Ok(Some(DataSourceExec::from_data_source(config)));
+    }
+    if !super::optimize_skewed_join::is_passthrough(plan.as_ref()) {
+        return Ok(None);
+    }
+    let Some(child) = regroup(plan.children()[0], scheme, slots, buckets)? else {
+        return Ok(None);
+    };
+    Ok(Some(replace_children_if_necessary(
+        Arc::clone(plan),
+        vec![child],
+    )?))
 }
 
 fn grouped_join(
@@ -152,13 +270,14 @@ mod tests {
     use crate::state::aqe::planner::AdaptivePlanner;
     use ballista_core::config::{
         BALLISTA_HASH_JOIN_MAX_BUILD_PARTITION_BYTES, BALLISTA_STORAGE_PARTITION_JOIN,
+        BALLISTA_STORAGE_PARTITION_JOIN_DIVISOR,
     };
     use ballista_core::extension::SessionConfigExt;
     use ballista_core::storage_partitioning::{
         BucketFile, BucketedParquetManifest, BucketedParquetTable,
     };
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
-    use datafusion::physical_plan::{ExecutionPlan, displayable};
+    use datafusion::physical_plan::displayable;
     use datafusion::prelude::{SessionConfig, SessionContext};
 
     fn source(buckets: u32, num_rows: Option<usize>) -> Arc<BucketedParquetTable> {
@@ -184,12 +303,14 @@ mod tests {
     async fn planned(
         left: u32,
         right: u32,
+        divisor: bool,
         sort: bool,
         num_rows: Option<usize>,
     ) -> String {
         let config = SessionConfig::new_with_ballista()
             .with_target_partitions(16)
             .set_bool(BALLISTA_STORAGE_PARTITION_JOIN, true)
+            .set_bool(BALLISTA_STORAGE_PARTITION_JOIN_DIVISOR, divisor)
             .set_u64(
                 BALLISTA_HASH_JOIN_MAX_BUILD_PARTITION_BYTES,
                 if sort { 1 } else { 0 },
@@ -337,8 +458,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn merging_buckets_cannot_move_a_per_partition_fetch() -> Result<()> {
+        use datafusion::catalog::TableProvider;
+        use datafusion::physical_plan::{expressions::lit, filter::FilterExecBuilder};
+        let ctx = SessionContext::new_with_config(
+            SessionConfig::new_with_ballista()
+                .set_bool(BALLISTA_STORAGE_PARTITION_JOIN, true),
+        );
+        let scan = source(8, Some(32))
+            .scan(&ctx.state(), None, &[], None)
+            .await?;
+        let filter: Arc<dyn ExecutionPlan> = Arc::new(
+            FilterExecBuilder::new(lit(true), scan)
+                .with_fetch(Some(1))
+                .build()?,
+        );
+        let slots = BTreeMap::from([
+            (None, 0),
+            (Some(0), 1),
+            (Some(1), 2),
+            (Some(2), 3),
+            (Some(3), 4),
+        ]);
+        let scheme = ballista_core::storage_partitioning::iceberg_bucket_scheme(
+            &DataType::Int64,
+            4,
+        );
+        assert!(regroup(&filter, &scheme, &slots, 4)?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn singleton_scans_are_not_regrouped_on_non_bucket_keys() {
+        use crate::state::task_builder::restrict_plan_to_partitions;
+        use datafusion::catalog::TableProvider;
+        use datafusion::physical_expr::{PhysicalExpr, expressions::Column};
+        use datafusion::physical_plan::joins::{HashJoinExecBuilder, PartitionMode};
+
+        let config = SessionConfig::new_with_ballista()
+            .set_bool(BALLISTA_STORAGE_PARTITION_JOIN, true)
+            .with_ballista_broadcast_join_threshold_bytes(0);
+        let ctx = SessionContext::new_with_config(config.clone());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let mut scans = Vec::new();
+        // Valid source-pruned layouts: one remaining bucket on each side.
+        // Their storage key is id, while the join below compares v.
+        for bucket in [3, 0] {
+            let provider = BucketedParquetTable::try_new(
+                schema.clone(),
+                BucketedParquetManifest {
+                    object_store_url: "file://".into(),
+                    key: "id".into(),
+                    buckets: 4,
+                    files: vec![BucketFile {
+                        path: format!("planning-bucket-{bucket}.parquet"),
+                        size: 128,
+                        bucket: Some(bucket),
+                        num_rows: Some(1),
+                    }],
+                },
+            )
+            .unwrap();
+            let scan = provider.scan(&ctx.state(), None, &[], None).await.unwrap();
+            scans.push(
+                restrict_plan_to_partitions(scan, &[bucket as usize], None).unwrap(),
+            );
+        }
+        let key = Arc::new(Column::new("v", 1)) as Arc<dyn PhysicalExpr>;
+        let hash = HashJoinExecBuilder::new(
+            scans[0].clone(),
+            scans[1].clone(),
+            vec![(key.clone(), key)],
+            JoinType::Inner,
+        )
+        .with_partition_mode(PartitionMode::Partitioned)
+        .build()
+        .unwrap();
+        let join = DynamicJoinSelectionExec::from_hash_join(&hash, 0).unwrap();
+        let diagnostics = StorageJoinDiagnostics::default();
+        let action = join
+            .to_actual_join(config.options(), Some(&diagnostics))
+            .unwrap();
+        assert!(matches!(action, JoinSelectionAction::Repartition(_)));
+        assert!(
+            diagnostics
+                .render()
+                .contains("join keys do not match storage keys")
+        );
+    }
+
+    #[tokio::test]
     async fn production_planner_preserves_storage_groups_before_exchanges() {
-        let equal = planned(4, 4, false, Some(32)).await;
+        let equal = planned(4, 4, false, false, Some(32)).await;
         assert!(equal.contains("HashJoinExec"), "{equal}");
         assert!(!equal.contains("ExchangeExec"), "{equal}");
         assert!(
@@ -349,18 +563,33 @@ mod tests {
             equal.contains("effective_groups=5, effective_buckets=4"),
             "{equal}"
         );
-        let sorted = planned(4, 4, true, Some(32)).await;
-        assert!(sorted.contains("SortMergeJoinExec"), "{sorted}");
-        assert!(!sorted.contains("ExchangeExec"), "{sorted}");
-        let unknown_size = planned(4, 4, true, None).await;
+        let divisor = planned(8, 4, true, true, Some(32)).await;
+        assert!(divisor.contains("SortMergeJoinExec"), "{divisor}");
+        assert!(!divisor.contains("ExchangeExec"), "{divisor}");
+        assert!(!divisor.contains("buckets=8"), "{divisor}");
+        assert!(
+            divisor.contains("selected: aligned 8/4 buckets"),
+            "{divisor}"
+        );
+        assert!(
+            divisor.contains("effective_groups=5, effective_buckets=4"),
+            "{divisor}"
+        );
+        let unknown_size = planned(4, 4, false, true, None).await;
         assert!(unknown_size.contains("SortMergeJoinExec"), "{unknown_size}");
         assert!(!unknown_size.contains("ExchangeExec"), "{unknown_size}");
-        let fallback = planned(8, 4, false, Some(32)).await;
+        let fallback = planned(8, 4, false, false, Some(32)).await;
         assert!(fallback.contains("ExchangeExec"), "{fallback}");
         assert!(
-            fallback.contains("fallback: storage layouts differ"),
+            fallback.contains("policy: divisor alignment disabled"),
             "{fallback}"
         );
+        let incompatible = planned(6, 4, true, false, Some(32)).await;
+        assert!(
+            incompatible.contains("fallback: non-divisor bucket counts"),
+            "{incompatible}"
+        );
+        assert!(incompatible.contains("ExchangeExec"), "{incompatible}");
     }
     #[tokio::test]
     async fn pipelined_explain_does_not_claim_storage_alignment() {
@@ -398,6 +627,7 @@ mod tests {
         let config = SessionConfig::new_with_ballista()
             .with_target_partitions(16)
             .set_bool(BALLISTA_STORAGE_PARTITION_JOIN, true)
+            .set_bool(BALLISTA_STORAGE_PARTITION_JOIN_DIVISOR, true)
             .with_ballista_broadcast_join_threshold_bytes(1024)
             .set_u64(
                 "datafusion.optimizer.hash_join_single_partition_threshold",
@@ -426,6 +656,35 @@ mod tests {
         assert!(!explained.contains("partitioning=Hash"), "{explained}");
         assert!(
             explained.contains("policy: broadcast selected; preserve probe parallelism"),
+            "{explained}"
+        );
+    }
+    #[tokio::test]
+    async fn divisor_policy_can_preserve_join_parallelism() {
+        use ballista_core::config::BALLISTA_STORAGE_PARTITION_JOIN_MIN_BUCKETS;
+        let config = SessionConfig::new_with_ballista()
+            .with_target_partitions(16)
+            .set_bool(BALLISTA_STORAGE_PARTITION_JOIN, true)
+            .set_bool(BALLISTA_STORAGE_PARTITION_JOIN_DIVISOR, true)
+            .set_u64(BALLISTA_STORAGE_PARTITION_JOIN_MIN_BUCKETS, 8)
+            .with_ballista_broadcast_join_threshold_bytes(0);
+        let ctx = SessionContext::new_with_config(config);
+        ctx.register_table("a", source(8, Some(32))).unwrap();
+        ctx.register_table("b", source(4, Some(32))).unwrap();
+        let logical = ctx
+            .sql("select a.id from a join b on a.id=b.id")
+            .await
+            .unwrap()
+            .into_optimized_plan()
+            .unwrap();
+        let explained =
+            AdaptivePlanner::explain(&ctx, &logical, "parallel_spj".into(), None)
+                .await
+                .unwrap();
+        assert!(explained.contains("ExchangeExec"), "{explained}");
+        assert!(explained.contains("buckets=8"), "{explained}");
+        assert!(
+            explained.contains("policy: effective_buckets=4 below minimum_buckets=8"),
             "{explained}"
         );
     }

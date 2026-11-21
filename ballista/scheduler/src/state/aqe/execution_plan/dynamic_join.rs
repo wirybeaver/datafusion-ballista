@@ -57,7 +57,7 @@ pub enum JoinInputState {
     Unknown,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DynamicJoinSelectionExec {
     pub left: Arc<dyn ExecutionPlan>,
     pub right: Arc<dyn ExecutionPlan>,
@@ -112,23 +112,10 @@ impl ExecutionPlan for DynamicJoinSelectionExec {
                 children.len()
             );
         }
-        Ok(Arc::new(DynamicJoinSelectionExec {
-            left: Arc::clone(&children[0]),
-            right: Arc::clone(&children[1]),
-            on: self.on.clone(),
-            filter: self.filter.clone(),
-            join_type: self.join_type,
-            projection: self.projection.clone(),
-            null_equality: self.null_equality,
-            properties: undecided_properties(
-                &self.properties,
-                &children[0],
-                &children[1],
-            ),
-            selection_state: self.selection_state.clone(),
-            null_aware: self.null_aware,
-            plan_id: self.plan_id,
-        }))
+        Ok(Arc::new(self.with_inputs(
+            Arc::clone(&children[0]),
+            Arc::clone(&children[1]),
+        )))
     }
 
     fn execute(
@@ -236,6 +223,19 @@ pub enum JoinSelectionAction {
 }
 
 impl DynamicJoinSelectionExec {
+    pub(crate) fn with_inputs(
+        &self,
+        left: Arc<dyn ExecutionPlan>,
+        right: Arc<dyn ExecutionPlan>,
+    ) -> Self {
+        Self {
+            properties: undecided_properties(&self.properties, &left, &right),
+            left,
+            right,
+            ..self.clone()
+        }
+    }
+
     // this is required, as we do not want to implement
     // ExecutionPlan::required_input_distribution as other
     // datafusion planners are going to add repartition
@@ -614,17 +614,8 @@ impl DynamicJoinSelectionExec {
 
     pub(crate) fn to_partitioned(&self) -> Self {
         Self {
-            left: self.left.clone(),
-            right: self.right.clone(),
-            on: self.on.clone(),
-            filter: self.filter.clone(),
-            join_type: self.join_type,
-            projection: self.projection.clone(),
-            null_equality: self.null_equality,
-            properties: self.properties.clone(),
             selection_state: JoinInputState::Repartitioned,
-            null_aware: self.null_aware,
-            plan_id: self.plan_id,
+            ..self.clone()
         }
     }
 
