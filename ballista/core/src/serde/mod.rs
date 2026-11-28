@@ -685,7 +685,7 @@ impl PhysicalExtensionCodec for BallistaPhysicalExtensionCodec {
         ctx: &PhysicalExprEncodeCtx<'_>,
     ) -> Result<()> {
         let encoded = if let Some(bloom) = node.downcast_ref::<RuntimeFilterBloomExpr>() {
-            bloom.payload().encode(buf)
+            bloom.payload()?.encode(buf)
         } else if let Some(pending) = node.downcast_ref::<PendingRuntimeFilterExpr>() {
             buf.push(PENDING_RUNTIME_FILTER_TAG);
             PendingRuntimeFilterProto {

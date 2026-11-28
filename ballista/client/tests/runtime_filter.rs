@@ -162,6 +162,10 @@ async fn distributed_runtime_filter_matches_unfiltered_joins() {
         .find(|line| line.contains("DataSourceExec:") && line.contains("parquet_probe/"))
         .unwrap_or_else(|| panic!("missing probe scan: {plan}"));
     assert!(reader.contains(" IN "), "{reader}");
+    assert!(
+        !reader.contains("runtime_minmax_row_groups_pruned="),
+        "{reader}"
+    );
     let (total, matched) = reader
         .split_once("row_groups_pruned_statistics=")
         .and_then(|(_, metrics)| metrics.split_once(" total → "))
@@ -268,6 +272,15 @@ async fn parquet_reader_runs_join_bloom_after_scan_predicates() {
         "{plan}"
     );
     assert!(!plan.contains("RuntimeFilterApplyExec"), "{plan}");
+    assert!(
+        reader
+            .split("runtime_minmax_row_groups_pruned=")
+            .nth(1)
+            .and_then(|s| s.split([',', ']']).next())
+            .and_then(|s| s.parse::<usize>().ok())
+            .is_some_and(|n| n > 0),
+        "expected disjoint row groups to be skipped by the Bloom bounds: {reader}"
+    );
     // The ordinary predicate alone passes 2,731 rows. Check the reader's
     // output, since checking join output would also pass with no Bloom probe.
     let output_rows: usize = reader
