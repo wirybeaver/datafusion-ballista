@@ -191,7 +191,9 @@ impl ExecutionEngine for DefaultExecutionEngine {
     ) -> Result<Arc<dyn QueryStageExecutor>> {
         let plan = plan
             .transform(|p| {
-                if let Some(reader) = p.downcast_ref::<ShuffleReaderExec>() {
+                if let Some(scan) = ballista_core::execution_plans::runtime_filter::with_runtime_row_group_pruning(&p) {
+                    Ok(Transformed::yes(scan))
+                } else if let Some(reader) = p.downcast_ref::<ShuffleReaderExec>() {
                     let mut reader = reader.with_work_dir(work_dir.to_string());
                     if let Some(client_pool) = &self.client_pool {
                         reader = reader.with_client_pool(client_pool.clone());

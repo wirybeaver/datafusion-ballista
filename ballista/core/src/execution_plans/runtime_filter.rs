@@ -21,6 +21,9 @@
 //! Missing/partial reports are never interpreted as empty filters. The scheduler
 //! unions all successful producer tasks before specializing a probe stage.
 
+mod row_group_pruning;
+pub use row_group_pruning::with_runtime_row_group_pruning;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
 use std::fmt::{self, Formatter};
 use std::sync::{Arc, OnceLock};
@@ -791,6 +794,7 @@ pub struct RuntimeFilterBloomExpr {
     filter_id: u64,
     bloom: Arc<[u8]>,
     has_null: bool,
+    bounds: Option<(ScalarValue, ScalarValue)>,
 }
 
 impl RuntimeFilterBloomExpr {
@@ -802,7 +806,14 @@ impl RuntimeFilterBloomExpr {
         if payload.version != VERSION || payload.bloom.len() != BLOOM_BYTES {
             return internal_err!("Invalid runtime Bloom predicate payload");
         }
+        let bounds = payload
+            .min
+            .as_ref()
+            .zip(payload.max.as_ref())
+            .map(|(min, max)| -> Result<_> { Ok((min.try_into()?, max.try_into()?)) })
+            .transpose()?;
         Ok(Self {
+            bounds,
             key,
             filter_id: payload.filter_id,
             bloom: payload.bloom.into(),
@@ -810,14 +821,24 @@ impl RuntimeFilterBloomExpr {
         })
     }
 
-    pub(crate) fn payload(&self) -> RuntimeFilterPayload {
-        RuntimeFilterPayload {
+    pub(crate) fn payload(&self) -> Result<RuntimeFilterPayload> {
+        Ok(RuntimeFilterPayload {
+            min: self
+                .bounds
+                .as_ref()
+                .map(|(min, _)| min.try_into())
+                .transpose()?,
+            max: self
+                .bounds
+                .as_ref()
+                .map(|(_, max)| max.try_into())
+                .transpose()?,
             filter_id: self.filter_id,
             version: VERSION,
             bloom: self.bloom.to_vec(),
             has_null: self.has_null,
             ..Default::default()
-        }
+        })
     }
 }
 
@@ -836,6 +857,7 @@ impl PartialEq for RuntimeFilterBloomExpr {
             && self.filter_id == other.filter_id
             && self.bloom == other.bloom
             && self.has_null == other.has_null
+            && self.bounds == other.bounds
     }
 }
 
@@ -888,6 +910,7 @@ impl PhysicalExpr for RuntimeFilterBloomExpr {
             key: children.remove(0),
             filter_id: self.filter_id,
             bloom: self.bloom.clone(),
+            bounds: self.bounds.clone(),
             has_null: self.has_null,
         }))
     }
@@ -1342,6 +1365,22 @@ mod tests {
                 ArrowWriter::try_new(file.reopen().unwrap(), schema.clone(), Some(props))
                     .unwrap();
             writer.write(&batch).unwrap();
+            let disjoint = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int64Array::from(vec![absent; 3]))],
+            )
+            .unwrap();
+            writer.write(&disjoint).unwrap();
+            let null_group = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int64Array::from(vec![
+                    Some(absent),
+                    None,
+                    Some(absent),
+                ]))],
+            )
+            .unwrap();
+            writer.write(&null_group).unwrap();
             writer.write(&batch).unwrap();
             writer.close().unwrap();
 
@@ -1387,6 +1426,7 @@ mod tests {
                 .unwrap()
                 .try_into_physical_plan(&ctx, &codec)
                 .unwrap();
+            let decoded = with_runtime_row_group_pruning(&decoded).unwrap();
             let mut stream = decoded.execute(0, ctx).unwrap();
             let mut publication = source.subscribe(19).result.clone();
             let first = tokio::time::timeout(
@@ -1413,7 +1453,14 @@ mod tests {
                         .iter()
                 })
                 .collect();
-            assert_eq!(keys, [Some(0), None]);
+            assert_eq!(keys, [None, Some(0), None]);
+            let pruned = decoded
+                .metrics()
+                .unwrap()
+                .sum_by_name("runtime_minmax_row_groups_pruned")
+                .unwrap()
+                .as_usize();
+            assert_eq!(pruned, usize::from(distinct_keys > MAX_VALUES));
         }
     }
 

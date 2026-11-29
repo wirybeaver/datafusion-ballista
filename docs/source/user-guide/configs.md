@@ -181,7 +181,10 @@ receive the same update in `RuntimeFilterApplyExec`.
 Broadcast joins (such as TPC-H Q19) and partitioned fallback joins can use
 filters from a completed build. Eligible Parquet readers evaluate small IN sets first,
 then ordinary scan predicates, then join Blooms, before materializing the
-remaining columns.
+remaining columns. Eligible Parquet scans can also skip row groups whose footer
+statistics exclude the build-key range of a complete join Bloom. A late range
+can prune groups the reader has yet to open.
+`runtime_minmax_row_groups_pruned` counts groups skipped this way.
 `EXPLAIN ANALYZE` shows the scan predicate and
 `pushdown_rows_pruned`. Filters do not cross LIMIT or aggregates.
 
