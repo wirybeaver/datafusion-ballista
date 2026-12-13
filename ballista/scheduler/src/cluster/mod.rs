@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod bucket_affinity;
+
 use crate::cluster::memory::{
     InMemoryCacheState, InMemoryClusterState, InMemoryJobState,
 };
@@ -615,6 +617,7 @@ fn bind_one(
     job_id: &JobId,
     budget: &mut AvailableVcores,
     resolver: Option<&dyn PartitionSliceableResolver>,
+    partition_limit: usize,
 ) -> Option<BoundTask> {
     if running_stage.pending.is_empty() {
         return None;
@@ -635,7 +638,7 @@ fn bind_one(
         .map(|bc| bc.max_partitions_per_task())
         .filter(|&n| n > 0)
         .unwrap_or(usize::MAX);
-    let split_max = (budget.vcores as usize).min(cap);
+    let split_max = (budget.vcores as usize).min(cap).min(partition_limit);
     // The union check rewrites the plan, so it runs only when it can change
     // the outcome (the pending partitions don't fit in one slice anyway), and
     // the stage keeps its answer for later binds.
@@ -735,39 +738,55 @@ fn bind_one(
 
 /// How [`bind_tasks_with`] picks the executor for the next task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BindStrategy {
+enum BindStrategy<'a> {
     /// Keep packing tasks onto the current (largest) executor until its
     /// vcore budget is drained, then move on to the next one.
     Bias,
     /// Hand each task to the next executor in the rotation, so multiple
     /// running stages each get one executor per round.
     RoundRobin,
+    /// Full membership is only collected for placement diagnostics.
+    BucketAffinity(&'a [&'a str]),
 }
 
-impl BindStrategy {
+impl BindStrategy<'_> {
     fn name(self) -> &'static str {
         match self {
             BindStrategy::Bias => "bias",
             BindStrategy::RoundRobin => "round robin",
+            BindStrategy::BucketAffinity(_) => "bucket affinity",
         }
     }
 
-    /// Index of the executor that should receive the next task, starting the
-    /// search at `start`. `None` means no executor has vcores left.
-    fn pick(self, budgets: &[&mut AvailableVcores], start: usize) -> Option<usize> {
-        match self {
-            BindStrategy::Bias => (start..budgets.len()).find(|&i| budgets[i].vcores > 0),
-            BindStrategy::RoundRobin => next_with_capacity(budgets, start),
-        }
+    /// Return the executor index and the number of partitions it may take.
+    fn pick(
+        self,
+        budgets: &[&mut AvailableVcores],
+        start: usize,
+        stage: &crate::state::execution_stage::RunningStage,
+        job_id: &JobId,
+    ) -> Option<(usize, usize)> {
+        let index = match self {
+            Self::Bias => bias_with_capacity(budgets, start),
+            Self::RoundRobin => next_with_capacity(budgets, start),
+            Self::BucketAffinity(members) => {
+                return bucket_affinity::pick(budgets, members, stage, job_id);
+            }
+        }?;
+        Some((index, usize::MAX))
     }
 
     /// Where the next search starts after a task was bound to `picked`.
     fn advance(self, picked: usize, len: usize) -> usize {
         match self {
-            BindStrategy::Bias => picked,
+            BindStrategy::Bias | BindStrategy::BucketAffinity(_) => picked,
             BindStrategy::RoundRobin => (picked + 1) % len,
         }
     }
+}
+
+fn bias_with_capacity(budgets: &[&mut AvailableVcores], start: usize) -> Option<usize> {
+    (start..budgets.len()).find(|&i| budgets[i].vcores > 0)
 }
 
 /// Circular scan for the first executor with free vcores, starting at
@@ -780,7 +799,7 @@ fn next_with_capacity(budgets: &[&mut AvailableVcores], start: usize) -> Option<
         .find(|&i| budgets[i].vcores > 0)
 }
 
-/// Shared driver behind [`bind_task_bias`] and [`bind_task_round_robin`].
+/// Shared driver for the built-in distribution policies.
 ///
 /// Walks the running jobs and their running stages, skipping stages for which
 /// `if_skip` returns true, and binds tasks to executors chosen by `strategy`
@@ -789,7 +808,7 @@ async fn bind_tasks_with(
     mut budgets: Vec<&mut AvailableVcores>,
     running_jobs: Arc<HashMap<JobId, JobInfoCache>>,
     if_skip: fn(Arc<dyn ExecutionPlan>) -> bool,
-    strategy: BindStrategy,
+    strategy: BindStrategy<'_>,
 ) -> Vec<BoundTask> {
     let mut schedulable_tasks: Vec<BoundTask> = vec![];
 
@@ -800,7 +819,9 @@ async fn bind_tasks_with(
 
     // Order by vcores desc: bias packs the largest executor first, round
     // robin starts its rotation there.
-    budgets.sort_by(|a, b| Ord::cmp(&b.vcores, &a.vcores));
+    if !matches!(strategy, BindStrategy::BucketAffinity(_)) {
+        budgets.sort_by(|a, b| Ord::cmp(&b.vcores, &a.vcores));
+    }
 
     let mut idx = 0usize;
     for (job_id, job_info) in running_jobs.iter() {
@@ -822,8 +843,10 @@ async fn bind_tasks_with(
                 black_list.push(running_stage.stage_id);
                 continue;
             }
-            loop {
-                let Some(picked) = strategy.pick(&budgets, idx) else {
+            while !running_stage.pending.is_empty() {
+                let Some((picked, limit)) =
+                    strategy.pick(&budgets, idx, running_stage, job_id)
+                else {
                     return schedulable_tasks;
                 };
                 idx = picked;
@@ -833,6 +856,7 @@ async fn bind_tasks_with(
                     job_id,
                     &mut *budgets[idx],
                     job_info.partition_sliceable_resolver.as_deref(),
+                    limit,
                 ) {
                     Some(bound) => {
                         schedulable_tasks.push(bound);
@@ -913,8 +937,8 @@ mod test {
 
     use crate::cluster::stage_has_input_collapse;
     use crate::cluster::{
-        BindStrategy, BoundTask, bind_one, bind_task_bias, bind_task_round_robin,
-        next_with_capacity,
+        BindStrategy, BoundTask, bias_with_capacity, bind_one, bind_task_bias,
+        bind_task_round_robin, next_with_capacity,
     };
     use crate::state::execution_graph::{ExecutionGraph, StaticExecutionGraph};
     use crate::state::task_manager::JobInfoCache;
@@ -1166,9 +1190,14 @@ mod test {
         };
         let mut bound = vec![];
         while budget.vcores > 0 {
-            let Some((_, task)) =
-                bind_one(stage, "session", &"job".into(), &mut budget, resolver)
-            else {
+            let Some((_, task)) = bind_one(
+                stage,
+                "session",
+                &"job".into(),
+                &mut budget,
+                resolver,
+                usize::MAX,
+            ) else {
                 break;
             };
             bound.push((task.global_input_partition_ids, task.vcores_consumed));
@@ -1331,9 +1360,9 @@ mod test {
     fn bias_strategy_never_wraps_back() {
         let mut budgets = vcores(&[2, 0, 1]);
         let budgets_ref: Vec<&mut AvailableVcores> = budgets.iter_mut().collect();
-        assert_eq!(BindStrategy::Bias.pick(&budgets_ref, 0), Some(0));
-        assert_eq!(BindStrategy::Bias.pick(&budgets_ref, 1), Some(2));
-        assert_eq!(BindStrategy::Bias.pick(&budgets_ref, 3), None);
+        assert_eq!(bias_with_capacity(&budgets_ref, 0), Some(0));
+        assert_eq!(bias_with_capacity(&budgets_ref, 1), Some(2));
+        assert_eq!(bias_with_capacity(&budgets_ref, 3), None);
         assert_eq!(BindStrategy::Bias.advance(2, 3), 2);
         assert_eq!(BindStrategy::RoundRobin.advance(2, 3), 0);
     }

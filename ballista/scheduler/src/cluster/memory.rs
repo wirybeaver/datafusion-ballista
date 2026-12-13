@@ -78,10 +78,17 @@ impl ClusterState for InMemoryClusterState {
     ) -> Result<Vec<BoundTask>> {
         let mut guard = self.available_vcores.lock().await;
 
+        let trace_affinity =
+            matches!(distribution, TaskDistributionPolicy::BucketAffinity)
+                && super::bucket_affinity::trace_enabled();
+        let mut members = Vec::new();
         let budgets: Vec<&mut AvailableVcores> = guard
-            .values_mut()
-            .filter_map(|data| {
-                (data.vcores > 0
+            .iter_mut()
+            .filter_map(|(id, data)| {
+                if trace_affinity {
+                    members.push(id.as_str());
+                }
+                ((data.vcores > 0 || trace_affinity)
                     && executors
                         .as_ref()
                         .map(|executors| executors.contains(&data.executor_id))
@@ -96,6 +103,15 @@ impl ClusterState for InMemoryClusterState {
             }
             TaskDistributionPolicy::RoundRobin => {
                 bind_task_round_robin(budgets, active_jobs, |_| false).await
+            }
+            TaskDistributionPolicy::BucketAffinity => {
+                super::bind_tasks_with(
+                    budgets,
+                    active_jobs,
+                    |_| false,
+                    super::BindStrategy::BucketAffinity(&members),
+                )
+                .await
             }
             TaskDistributionPolicy::Custom(ref policy) => {
                 policy.bind_tasks(budgets, active_jobs).await?

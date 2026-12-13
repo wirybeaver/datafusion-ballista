@@ -43,6 +43,11 @@ position, so a four-bucket manifest has five execution groups even when some
 are empty. Projecting away the key drops the partition guarantee and still
 allows the query to execute.
 
+The versioned Iceberg scheme encodes non-null bucket IDs as four-byte
+big-endian unsigned integers and NULL as an empty byte vector. Providers
+using another encoding must declare a distinct scheme. Identical opaque
+layouts support equal-layout SPJ.
+
 The manifest supplies the registered object-store URL, key name, bucket count,
 and each file's object path, exact byte length, optional exact row count, and
 bucket label. A minimal construction is:
@@ -86,6 +91,10 @@ let config = SessionConfig::new_with_ballista()
     .set_bool("ballista.optimizer.storage_partition_join_divisor", true);
 ```
 
+SPJ requires staged execution, adaptive planning, and adaptive join selection.
+For pipelined execution or disabled adaptive settings, Ballista keeps ordinary
+scan partitioning and reports the reason in `EXPLAIN` when SPJ is requested.
+
 The production AQE planner aligns ordinary inner equi-joins on the supported
 bucketing key before it creates exchanges. It uses the existing Hash Join or
 Sort-Merge Join selection; source-provided per-group row counts allow the
@@ -113,8 +122,11 @@ The provider reports whole-scan as well as per-group statistics. A known-small
 build remains eligible for the existing broadcast policy; that decision is
 checked before regrouping the probe, preserving its original parallelism.
 Source grouping is distinct from a join that already requested a shuffle.
+For a build input from an unexecuted join, AQE can stage the build to measure
+its size before deciding whether to broadcast. `EXPLAIN` reports deferred
+decisions when child joins are unresolved.
 
-`EXPLAIN` uses the initial AQE plan when adaptive planning is enabled. Its
+With SPJ enabled and supported, `EXPLAIN` shows the initial AQE plan. Its
 `distributed_plan` row includes each join's storage-group decision, scheme,
 effective execution-group count (including the null group), and effective
 non-null bucket count. Rejections distinguish unsupported semantics/layouts
@@ -130,6 +142,24 @@ preserves ordered exchanges because concatenating their sorted partitions
 would lose the advertised ordering. Native unordered downstream shuffles
 remain eligible for ordinary coalescing.
 
+## Bucket affinity
+
+Enable affinity on the scheduler with push scheduling.
+
+```text
+ballista-scheduler --scheduler-policy push-staged --task-distribution bucket-affinity
+ballista-executor --task-scheduling-policy push-staged ...
+```
+
+Ballista computes a key for each aligned group from the source inventory,
+scheme, and group ID once per stage. Rendezvous hashing ranks eligible
+executors by that key and executor ID. If the preferred executor is busy,
+the next available executor takes the whole group. After executor loss, a new
+attempt processes the same input files.
+
+The default remains `bias`. Pull scheduling can only assign work to the
+requesting executor, so it falls back to `bias`.
+
 ## Inspect and validate
 
 `EXPLAIN` shows `Grouped(scheme, group_ids, count)` on eligible scans. In a
@@ -138,10 +168,14 @@ usual exchange remains. Grouped properties are distinct from native hash
 routing, including after projection and downstream joins. Partition-dependent
 dynamic filtering is conservatively disabled for multi-group source joins.
 
-Enable the storage-join optimizer's debug log to see divisor alignment and
-fallback decisions. `EXPLAIN ANALYZE`
+Enable `ballista_scheduler::cluster=DEBUG` to see preferred/actual affinity
+placement and capacity fallback reasons. Enable the storage-join optimizer's
+debug log to see divisor alignment and fallback decisions. `EXPLAIN ANALYZE`
 provides ordinary scan, join, and shuffle metrics. Storage reads and shuffle
 traffic are separate costs.
+
+Affinity diagnostics distinguish `preferred-capacity-exhausted` from
+`preferred-ineligible`, while keeping the complete normalized group intact.
 
 The integration fixture uses real Parquet data, duplicate keys, nulls,
 asymmetric empty buckets, several files per group, both join algorithms,
