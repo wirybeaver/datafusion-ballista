@@ -171,14 +171,17 @@ impl PhysicalOptimizerRule for OptimizeSkewedJoinRule {
 
 /// These operators can process each shard independently unless they carry a
 /// fetch limit: applying that limit to each shard changes the selected rows.
-fn skip_passthrough(mut plan: &Arc<dyn ExecutionPlan>) -> &Arc<dyn ExecutionPlan> {
-    while plan.fetch().is_none()
+pub(super) fn is_passthrough(plan: &dyn ExecutionPlan) -> bool {
+    plan.fetch().is_none()
         && (plan.is::<ProjectionExec>()
             || plan.is::<FilterExec>()
             || plan
                 .downcast_ref::<SortExec>()
                 .is_some_and(|sort| sort.preserve_partitioning()))
-    {
+}
+
+fn skip_passthrough(mut plan: &Arc<dyn ExecutionPlan>) -> &Arc<dyn ExecutionPlan> {
+    while is_passthrough(plan.as_ref()) {
         plan = plan.children()[0];
     }
     plan

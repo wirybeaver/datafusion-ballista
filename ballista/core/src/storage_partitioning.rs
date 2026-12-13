@@ -130,8 +130,8 @@ pub fn iceberg_bucket_scheme(data_type: &DataType, buckets: u32) -> String {
 }
 
 /// Recognize this adapter's domain without accepting arbitrary matching labels.
-pub fn iceberg_bucket_count(scheme: &str) -> Option<u32> {
-    let (_, count) = scheme.rsplit_once(":buckets=")?;
+pub fn iceberg_bucket_spec(scheme: &str) -> Option<(&str, u32)> {
+    let (prefix, count) = scheme.rsplit_once(":buckets=")?;
     let count = count.parse::<u32>().ok()?;
     if count == 0 {
         return None;
@@ -139,7 +139,7 @@ pub fn iceberg_bucket_count(scheme: &str) -> Option<u32> {
     [DataType::Int32, DataType::Int64]
         .iter()
         .any(|ty| iceberg_bucket_scheme(ty, count) == scheme)
-        .then_some(count)
+        .then_some((prefix, count))
 }
 
 /// Canonical label for a bucket or for the separate null group.
