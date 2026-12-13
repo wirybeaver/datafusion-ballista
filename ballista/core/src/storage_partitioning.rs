@@ -185,11 +185,13 @@ impl TableProvider for BucketedParquetTable {
         let statistics =
             statistics_for_files(groups.iter().flat_map(FileGroup::iter), &self.schema);
         let groups = with_group_statistics(groups, &self.schema);
-        let enabled = state
-            .config_options()
-            .extensions
-            .get::<BallistaConfig>()
-            .is_some_and(|config| config.storage_partition_join_enabled());
+        let config = state.config_options().extensions.get::<BallistaConfig>();
+        let enabled = if let Some(config) = config {
+            config.storage_partition_join_enabled()
+                && config.storage_join_fallback()?.is_none()
+        } else {
+            false
+        };
         let partitioning = if enabled {
             let key = Column::new_with_schema(&self.manifest.key, &self.schema)?;
             let ty = self.schema.field(key.index()).data_type();
