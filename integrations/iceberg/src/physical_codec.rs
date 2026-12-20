@@ -29,7 +29,8 @@ pub(crate) fn after(
 ) -> Arc<dyn PhysicalExtensionCodec> {
     let base =
         codec.unwrap_or_else(|| Arc::new(BallistaPhysicalExtensionCodec::default()));
-    let iceberg = IcebergPhysicalCodec::new(Runtime::new(&crate::wire::RUNTIME));
+    let iceberg = IcebergPhysicalCodec::new(Runtime::new(&crate::wire::RUNTIME))
+        .with_file_scan_task_provider_codec(Arc::new(crate::bucket::BucketCodec));
     Arc::new(ComposedPhysicalExtensionCodec::new(vec![
         base,
         Arc::new(iceberg),

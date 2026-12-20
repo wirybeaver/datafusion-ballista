@@ -50,6 +50,7 @@ iceberg = { git = "https://github.com/apache/iceberg-rust", rev = "0c6e6b64a8963
 iceberg-datafusion = { features = ["proto"], git = "https://github.com/apache/datafusion-iceberg", rev = "35c5a9a9a92b0964db9ecae7a61e2f790036e796" }
 # Storage for rebuilt tables: S3 and local files by default.
 iceberg-storage-opendal = { git = "https://github.com/apache/iceberg-rust", rev = "0c6e6b64a8963ca21d4646352a242771aa2dfa52" }
+rmp-serde = "1.3"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread"] }

@@ -824,6 +824,7 @@ dependencies = [
  "iceberg-catalog-rest",
  "iceberg-datafusion",
  "iceberg-storage-opendal",
+ "rmp-serde",
  "serde",
  "serde_json",
  "tempfile",
