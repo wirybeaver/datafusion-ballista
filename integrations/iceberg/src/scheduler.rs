@@ -23,7 +23,7 @@ use ballista_core::utils::default_session_builder;
 use ballista_scheduler::config::SchedulerConfig;
 use datafusion::catalog::CatalogProvider;
 
-use crate::{IcebergLogicalCodec, IcebergPhysicalCodec, register_iceberg};
+use crate::{IcebergLogicalCodec, register_iceberg};
 
 /// Readies a [`SchedulerConfig`] for Iceberg.
 pub trait SchedulerConfigExt {
@@ -46,7 +46,7 @@ impl SchedulerConfigExt for SchedulerConfig {
         catalogs: impl IntoIterator<Item = (N, Arc<dyn CatalogProvider>)>,
     ) -> Self {
         let logical = IcebergLogicalCodec::after(self.override_logical_codec.take());
-        let physical = IcebergPhysicalCodec::after(self.override_physical_codec.take());
+        let physical = crate::physical_codec::after(self.override_physical_codec.take());
         self.override_logical_codec = Some(logical);
         self.override_physical_codec = Some(physical);
         let base = self
