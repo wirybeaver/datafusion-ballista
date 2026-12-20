@@ -155,6 +155,18 @@ pub fn as_partition_sliceable(
 /// This is a stopgap for an `ExecutionPlan` method that would let each node
 /// restrict itself; see [`PartitionSliceable`].
 pub trait PartitionSliceableResolver: Debug + Send + Sync {
+    /// Combine a leaf's whole input partitions according to a proven mapping.
+    /// A provider may decline the rewrite. The output must expose the target
+    /// layout on the original scan keys and drop invalidated orderings.
+    fn regroup(
+        &self,
+        _plan: &Arc<dyn ExecutionPlan>,
+        _mapping: &datafusion::physical_expr::PartitionMapping,
+        _target: &dyn datafusion::physical_expr::PhysicalPartitioning,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        Ok(None)
+    }
+
     /// Restrict `plan` to `partitions`, or return `None` for a node this
     /// resolver does not know.
     ///

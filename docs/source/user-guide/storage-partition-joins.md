@@ -28,10 +28,12 @@ broadcast policy.
 
 ```rust
 let config = SessionConfig::new_with_ballista()
-    .set_bool("ballista.optimizer.storage_partition_join", true);
+    .set_bool("ballista.optimizer.storage_partition_join", true)
+    .set_bool("ballista.optimizer.storage_partition_join_regroup", true)
+    .set_u64("ballista.optimizer.storage_partition_join_min_partitions", 4);
 ```
 
-The optimization defaults to off. It requires staged execution, adaptive
+Both optimizations default to off. They require staged execution, adaptive
 planning, and adaptive join selection. `EXPLAIN` reports the initial decision.
 A small build can still be broadcast. When the per-partition hash build budget
 is enabled, large or unknown groups use a sort-merge join.
@@ -48,11 +50,18 @@ implementation. After checking join keys, Ballista uses the provider's
 `PartitioningRelationship` to decide whether to reuse the layout.
 
 - `Equal` permits the join to consume corresponding partitions directly.
-- All other relationships keep ordinary shuffle planning.
+- `SourceFiner` and `TargetFiner` identify which input to regroup. With
+  regrouping enabled, Ballista combines its partitions using the supplied
+  mapping and keeps the other input intact. The minimum partition count
+  (default 1) limits the loss of parallelism.
+- `Unproven` keeps ordinary shuffle planning.
 
 File-backed scans can use DataFusion file groups. For other scans, register
 a `PartitionSliceableResolver` on the session and scheduler. Its
 `restrict_to_partitions` method selects the task's inputs in local order.
+Its optional `regroup` method combines whole partitions and must preserve
+the target layout on the scan's own keys. If a scan declines regrouping,
+Ballista falls back to a shuffle.
 
 Codecs must preserve the selected inputs and layout across task transport.
 Use DataFusion's decoder registry for custom partitioning on built-in

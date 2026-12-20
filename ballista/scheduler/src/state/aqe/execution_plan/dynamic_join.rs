@@ -16,6 +16,7 @@
 // under the License.
 
 use ballista_core::config::BallistaConfig;
+use ballista_core::execution_plans::plan_algebra::PartitionSliceableResolver;
 use datafusion::physical_plan::statistics::StatisticsContext;
 use datafusion::physical_plan::{Partitioning, StatisticsArgs};
 use datafusion::{
@@ -57,7 +58,7 @@ pub enum JoinInputState {
     Unknown,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DynamicJoinSelectionExec {
     pub left: Arc<dyn ExecutionPlan>,
     pub right: Arc<dyn ExecutionPlan>,
@@ -112,23 +113,10 @@ impl ExecutionPlan for DynamicJoinSelectionExec {
                 children.len()
             );
         }
-        Ok(Arc::new(DynamicJoinSelectionExec {
-            left: Arc::clone(&children[0]),
-            right: Arc::clone(&children[1]),
-            on: self.on.clone(),
-            filter: self.filter.clone(),
-            join_type: self.join_type,
-            projection: self.projection.clone(),
-            null_equality: self.null_equality,
-            properties: undecided_properties(
-                &self.properties,
-                &children[0],
-                &children[1],
-            ),
-            selection_state: self.selection_state.clone(),
-            null_aware: self.null_aware,
-            plan_id: self.plan_id,
-        }))
+        Ok(Arc::new(self.with_inputs(
+            Arc::clone(&children[0]),
+            Arc::clone(&children[1]),
+        )))
     }
 
     fn execute(
@@ -236,6 +224,19 @@ pub enum JoinSelectionAction {
 }
 
 impl DynamicJoinSelectionExec {
+    pub(crate) fn with_inputs(
+        &self,
+        left: Arc<dyn ExecutionPlan>,
+        right: Arc<dyn ExecutionPlan>,
+    ) -> Self {
+        Self {
+            properties: undecided_properties(&self.properties, &left, &right),
+            left,
+            right,
+            ..self.clone()
+        }
+    }
+
     // this is required, as we do not want to implement
     // ExecutionPlan::required_input_distribution as other
     // datafusion planners are going to add repartition
@@ -255,6 +256,7 @@ impl DynamicJoinSelectionExec {
         &self,
         config: &ConfigOptions,
         diagnostics: Option<&StorageJoinDiagnostics>,
+        resolver: Option<&dyn PartitionSliceableResolver>,
     ) -> Result<JoinSelectionAction> {
         // `datafusion.optimizer.prefer_hash_join` is deliberately NOT consulted
         // here. It is a *planner* flag: DataFusion applies it when it builds the
@@ -370,7 +372,8 @@ impl DynamicJoinSelectionExec {
         // already in the right place (TPC-H q18 moved 60M rows twice).
         if partition_mode == PartitionMode::Partitioned
             && bc.storage_partition_join_enabled()
-            && let Some(action) = try_storage_join(self, &bc, swap_inputs, diagnostics)?
+            && let Some(action) =
+                try_storage_join(self, &bc, swap_inputs, diagnostics, resolver)?
         {
             return Ok(action);
         }
@@ -614,17 +617,8 @@ impl DynamicJoinSelectionExec {
 
     pub(crate) fn to_partitioned(&self) -> Self {
         Self {
-            left: self.left.clone(),
-            right: self.right.clone(),
-            on: self.on.clone(),
-            filter: self.filter.clone(),
-            join_type: self.join_type,
-            projection: self.projection.clone(),
-            null_equality: self.null_equality,
-            properties: self.properties.clone(),
             selection_state: JoinInputState::Repartitioned,
-            null_aware: self.null_aware,
-            plan_id: self.plan_id,
+            ..self.clone()
         }
     }
 
@@ -1210,7 +1204,7 @@ mod tests {
         bc.set("optimizer.stage_build_side", &stage_build_side.to_string())
             .unwrap();
         config.extensions.insert(bc);
-        dj.to_actual_join(&config, None).unwrap()
+        dj.to_actual_join(&config, None, None).unwrap()
     }
 
     /// Run the resolver's join-strategy decision for `join_type` with `left_rows`
@@ -1952,7 +1946,7 @@ mod tests {
         let exec =
             repartitioned_join_between_exchanges(&[500 * MB], PROBE_PARTITION_BYTES);
         let action = exec
-            .to_actual_join(&config_with_max_build(200 * MB), None)
+            .to_actual_join(&config_with_max_build(200 * MB), None, None)
             .unwrap();
         let rendered = displayable(resolved_plan(&action).as_ref())
             .indent(false)
@@ -1969,7 +1963,7 @@ mod tests {
             ..repartitioned_join_between_exchanges(&[500 * MB], PROBE_PARTITION_BYTES)
         };
         let action = exec
-            .to_actual_join(&config_with_max_build(200 * MB), None)
+            .to_actual_join(&config_with_max_build(200 * MB), None, None)
             .unwrap();
         let plan = resolved_plan(&action);
         assert!(plan.is::<SortMergeJoinExec>(), "{}", plan.name());
@@ -2001,7 +1995,7 @@ mod tests {
         let exec =
             repartitioned_join_between_exchanges(&[50 * MB], PROBE_PARTITION_BYTES);
         let action = exec
-            .to_actual_join(&config_with_max_build(200 * MB), None)
+            .to_actual_join(&config_with_max_build(200 * MB), None, None)
             .unwrap();
         let rendered = displayable(resolved_plan(&action).as_ref())
             .indent(false)
@@ -2053,7 +2047,7 @@ mod tests {
         );
 
         let action = exec
-            .to_actual_join(&config_with_max_build(200 * MB), None)
+            .to_actual_join(&config_with_max_build(200 * MB), None, None)
             .unwrap();
         let rendered = displayable(resolved_plan(&action).as_ref())
             .indent(false)
@@ -2073,7 +2067,7 @@ mod tests {
         );
 
         let action = exec
-            .to_actual_join(&config_with_max_build(200 * MB), None)
+            .to_actual_join(&config_with_max_build(200 * MB), None, None)
             .unwrap();
         let rendered = displayable(resolved_plan(&action).as_ref())
             .indent(false)
@@ -2094,7 +2088,7 @@ mod tests {
             let mut config = config_with_max_build(200 * MB);
             config.optimizer.prefer_hash_join = prefer_hash_join;
 
-            let action = exec.to_actual_join(&config, None).unwrap();
+            let action = exec.to_actual_join(&config, None, None).unwrap();
             let rendered = displayable(resolved_plan(&action).as_ref())
                 .indent(false)
                 .to_string();
@@ -2114,7 +2108,7 @@ mod tests {
         let exec =
             repartitioned_join_between_exchanges(&[500 * MB], PROBE_PARTITION_BYTES);
         let action = exec
-            .to_actual_join(&config_with_max_build(0), None)
+            .to_actual_join(&config_with_max_build(0), None, None)
             .unwrap();
         let rendered = displayable(resolved_plan(&action).as_ref())
             .indent(false)
