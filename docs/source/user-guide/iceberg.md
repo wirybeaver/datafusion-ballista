@@ -27,6 +27,14 @@ the executors.
 
 This integration uses DataFusion 56 and the Ballista crates in the same
 checkout. It has a separate Cargo workspace and lockfile in `integrations/iceberg`.
+Follow the [DataFusion 56 setup](storage-partition-joins.md#testing-with-datafusion-56)
+and use the same override in both workspaces.
+
+```shell
+uv run dev/configure_storage_partition_join.py ../datafusion-d100
+cargo test --manifest-path integrations/iceberg/Cargo.toml --config .local/spj-cargo.toml \
+  --profile ci --features scheduler,executor --test scan --test codec --test flight_sql
+```
 
 Iceberg support is experimental. Its behavior and API may change.
 
@@ -55,6 +63,38 @@ ctx.sql("SELECT * FROM rest.ns.t").await?.show().await?;
 
 For a single live table, use `IcebergTableProvider::from_catalog(catalog, ident)`.
 For a historical snapshot use `IcebergTableProvider::from_table(table, Some(snapshot_id))`.
+
+## Bucketed storage partition joins
+
+Enable [storage partition joins](storage-partition-joins.md) and optional
+regrouping in the session before calling `register_iceberg`.
+
+```rust
+let config = SessionConfig::new_with_ballista()
+    .set_bool("ballista.optimizer.storage_partition_join", true)
+    .set_bool("ballista.optimizer.storage_partition_join_regroup", true);
+```
+
+Iceberg's `bucket(N, k)` hashes `k` and reduces the masked hash modulo `N`.
+The scheduler reads the resulting bucket IDs from the manifest. For the
+same integer key, buckets 0 and 4 of an 8-bucket table both match bucket 0
+of a 4-bucket table because `bucket(8, k) % 4 = bucket(4, k)`. The resolver regroups
+file tasks on the finer side and sends each executor only its assigned groups.
+The original Iceberg reader applies deletes and predicates.
+
+The prototype accepts one integer or long bucket transform with 1 to 65,536
+buckets. It keeps an extra slot for NULL, so 8 and 4 buckets appear as 9 and 5
+groups in `EXPLAIN`. The minimum partition setting includes that slot. Missing
+keys, mixed partition specs, and unsupported transforms use ordinary scans.
+
+For a local comparison on two 65,536-row tables, run the optional benchmark.
+It warms both configurations and compares output for four timed queries in
+off, on, on, off order.
+
+```shell
+cargo test --manifest-path integrations/iceberg/Cargo.toml --config .local/spj-cargo.toml \
+  --profile ci --test scan -- benchmark_bucket_join --ignored --nocapture
+```
 
 ## SQL clients
 
@@ -101,7 +141,7 @@ Metadata files never change, so every node rebuilds exactly that version.
   version, and each new query reads the latest one.
 - **A static table** is sent as the version it holds.
 - **A scan** carries the file tasks planned for the pinned snapshot, including
-  the projected columns and predicates. The scheduler lists files during
+  the selected groups and bucket labels. The scheduler lists files during
   planning. Serialized task size grows with the files assigned to the task.
 
 Only the node that plans a query talks to a catalog: the client, or the
@@ -124,7 +164,6 @@ and executors must all set the same codecs in the same order.
   on Ballista yet".
 - **No metadata tables.** Tables such as `t$snapshots` can't be sent to the
   scheduler yet.
-- **One task per scan.** Each scan assigns all of its files to one partition.
 - **No encrypted tables.** A table with `encryption.key-id` set fails to load
   on the scheduler and executors, which have no key management client.
 - **Storage credentials travel in plain text.** Each table's serialized

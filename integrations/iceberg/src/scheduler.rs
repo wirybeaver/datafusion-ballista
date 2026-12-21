@@ -47,6 +47,9 @@ impl SchedulerConfigExt for SchedulerConfig {
     ) -> Self {
         let logical = IcebergLogicalCodec::after(self.override_logical_codec.take());
         let physical = crate::physical_codec::after(self.override_physical_codec.take());
+        self.partition_sliceable_resolver = Some(crate::bucket::IcebergResolver::new(
+            self.partition_sliceable_resolver.take(),
+        ));
         self.override_logical_codec = Some(logical);
         self.override_physical_codec = Some(physical);
         let base = self

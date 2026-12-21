@@ -27,12 +27,11 @@ use datafusion::catalog::{
 use datafusion::common::{Result, not_impl_err};
 use datafusion::datasource::TableType;
 use datafusion::datasource::source::DataSourceExec;
-use datafusion::execution::TaskContext;
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_plan::ExecutionPlan;
 use iceberg::table::Table;
-use iceberg_datafusion::read::{FileScanTaskProviderBuilder, IcebergDataSource};
+use iceberg_datafusion::read::IcebergDataSource;
 use iceberg_datafusion::{IcebergTableProvider, IcebergTableSource, to_datafusion_error};
 
 /// A session's catalogs, serving each catalog-backed Iceberg table as a
@@ -175,17 +174,14 @@ impl TableProvider for PinnedTable {
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let schema = datafusion::common::utils::project_schema(&self.schema, projection)?;
-        // Keep one task per scan until a resolver can slice Iceberg file groups.
-        let config = state.config().clone().with_target_partitions(1);
-        let context = TaskContext::from(state).with_session_config(config);
-        let tasks = FileScanTaskProviderBuilder::new(
-            Arc::new(context),
-            self.table.clone(),
-            Arc::clone(&schema),
+        let tasks = crate::bucket::plan_files(
+            state,
+            &self.table,
+            self.snapshot_id,
+            &schema,
+            filters,
+            limit,
         )
-        .with_snapshot_id(self.snapshot_id)
-        .with_filters(filters)
-        .build()
         .await?;
         let source = IcebergDataSource::builder(
             state.config(),

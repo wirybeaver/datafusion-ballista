@@ -117,4 +117,156 @@ mod standalone {
         }
         Ok(())
     }
+
+    type Tables = Vec<(&'static str, Arc<iceberg_datafusion::IcebergTableProvider>)>;
+
+    async fn write_bucket_tables(dir: &Path, rows: &str) -> Result<Tables> {
+        use iceberg::spec::{
+            NestedField, PartitionSpec, PrimitiveType, Schema, Transform, Type,
+        };
+        use iceberg::{NamespaceIdent, TableCreation, TableIdent};
+        use iceberg_datafusion::{IcebergTableProvider, to_datafusion_error};
+
+        let catalog = memory_catalog(dir).await;
+        let writer = SessionContext::new();
+        let mut tables = Vec::new();
+        let ns = NamespaceIdent::new("ns".to_owned());
+        for (name, count) in [("items", 8), ("orders", 4)] {
+            let schema = Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Long))
+                        .into(),
+                ])
+                .build()
+                .map_err(to_datafusion_error)?;
+            let spec = PartitionSpec::builder(schema.clone())
+                .add_partition_field("id", "id_bucket", Transform::Bucket(count))
+                .and_then(|builder| builder.build())
+                .map_err(to_datafusion_error)?;
+            let creation = TableCreation::builder()
+                .name(name.into())
+                .schema(schema)
+                .partition_spec(spec.into_unbound())
+                .build();
+            catalog
+                .create_table(&ns, creation)
+                .await
+                .map_err(to_datafusion_error)?;
+            let provider = Arc::new(
+                IcebergTableProvider::from_catalog(
+                    catalog.clone(),
+                    TableIdent::new(ns.clone(), name.into()),
+                )
+                .await?,
+            );
+            writer.register_table(name, provider.clone())?;
+            writer
+                .sql(&format!("INSERT INTO {name} {rows}"))
+                .await?
+                .collect()
+                .await?;
+            tables.push((name, provider));
+        }
+
+        Ok(tables)
+    }
+
+    async fn join_context(tables: &Tables, enabled: bool) -> Result<SessionContext> {
+        use ballista_core::config::{
+            BALLISTA_HASH_JOIN_MAX_BUILD_PARTITION_BYTES,
+            BALLISTA_STORAGE_PARTITION_JOIN, BALLISTA_STORAGE_PARTITION_JOIN_REGROUP,
+        };
+        let config = SessionConfig::new_with_ballista()
+            .with_target_partitions(12)
+            .set_str(BALLISTA_SCHEDULER_MAX_PARTITIONS_PER_TASK, "1")
+            .set_bool(BALLISTA_STORAGE_PARTITION_JOIN, enabled)
+            .set_bool(BALLISTA_STORAGE_PARTITION_JOIN_REGROUP, true)
+            .set_u64(BALLISTA_HASH_JOIN_MAX_BUILD_PARTITION_BYTES, 0)
+            .with_ballista_broadcast_join_threshold_bytes(0)
+            .with_ballista_broadcast_join_threshold_rows(0);
+        let state = SessionStateBuilder::new()
+            .with_config(config)
+            .with_default_features()
+            .build();
+        let ctx = SessionContext::standalone_with_state(register_iceberg(state)).await?;
+        for (name, provider) in tables {
+            ctx.register_table(*name, provider.clone())?;
+        }
+        Ok(ctx)
+    }
+
+    async fn explain(ctx: &SessionContext, sql: &str) -> Result<String> {
+        let plan = ctx.sql(&format!("EXPLAIN {sql}")).await?.collect().await?;
+        Ok(datafusion::common::test_util::batches_to_string(&plan))
+    }
+
+    #[tokio::test]
+    async fn bucket_join_uses_manifest_groups_across_split_tasks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tables = write_bucket_tables(
+            dir.path(),
+            "VALUES (12), (15), (18), (13), (13), (NULL)",
+        )
+        .await?;
+        let ctx = join_context(&tables, true).await?;
+        // 12 and 18 belong to bucket 4, 15 to bucket 0. All three must
+        // reach bucket 0 of the four-bucket input. Duplicate 13 joins four times.
+        let sql = "SELECT i.id FROM items i JOIN orders o ON i.id = o.id";
+        let plan = explain(&ctx, sql).await?;
+        assert!(plan.contains("selected: aligned 9/5 groups"), "{plan}");
+        let equal =
+            explain(&ctx, "SELECT i.id FROM items i JOIN items j ON i.id = j.id").await?;
+        assert!(
+            equal.contains("selected: compatible storage groups"),
+            "{equal}"
+        );
+        let rows = ctx.sql(sql).await?.collect().await?;
+        assert_batches_sorted_eq!(
+            [
+                "+----+", "| id |", "+----+", "| 12 |", "| 13 |", "| 13 |", "| 13 |",
+                "| 13 |", "| 15 |", "| 18 |", "+----+"
+            ],
+            &rows
+        );
+        Ok(())
+    }
+
+    /// Local end-to-end comparison on the same immutable Iceberg files.
+    #[tokio::test]
+    #[ignore = "manual timing run"]
+    async fn benchmark_bucket_join() -> Result<()> {
+        use datafusion::common::test_util::batches_to_string;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir()?;
+        let tables = write_bucket_tables(
+            dir.path(),
+            "SELECT nullif(id, 0) AS id FROM range(65536) AS t(id)",
+        )
+        .await?;
+        let off = join_context(&tables, false).await?;
+        let on = join_context(&tables, true).await?;
+        let sql = "SELECT count(*), sum(i.id) FROM items i JOIN orders o ON i.id = o.id";
+        let baseline = explain(&off, sql).await?;
+        let aligned = explain(&on, sql).await?;
+        assert!(baseline.contains("Hash(["), "{baseline}");
+        assert!(
+            aligned.contains("selected: aligned 9/5 groups")
+                && !aligned.contains("Hash(["),
+            "{aligned}"
+        );
+
+        let run = async |ctx: &SessionContext| ctx.sql(sql).await?.collect().await;
+        let expected = batches_to_string(&run(&off).await?);
+        assert_eq!(batches_to_string(&run(&on).await?), expected);
+        for enabled in [false, true, true, false] {
+            let ctx = if enabled { &on } else { &off };
+            let start = Instant::now();
+            let results = run(ctx).await?;
+            let elapsed = start.elapsed();
+            assert_eq!(batches_to_string(&results), expected);
+            println!("SPJ={enabled} elapsed={elapsed:?}");
+        }
+        Ok(())
+    }
 }

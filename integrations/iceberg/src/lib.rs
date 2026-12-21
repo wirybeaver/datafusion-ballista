@@ -53,13 +53,14 @@
 //! # Limitations
 //!
 //! - Reads only.
-//! - Each scan runs as a single task.
+//! - Bucket-aware joins currently support a single integer or long bucket transform.
 //! - No metadata tables such as `t$snapshots`.
 //! - A view, or a `DataFrame` or prepared statement reused across runs, reads
 //!   the version from when it was planned.
 //! - No encrypted tables.
 //! - Storage credentials travel in plain text.
 
+mod bucket;
 mod catalog;
 #[cfg(feature = "executor")]
 mod executor;
@@ -94,6 +95,8 @@ pub fn register_iceberg(mut state: SessionState) -> SessionState {
         return state;
     }
     let config = state.config_mut();
+    let resolver =
+        bucket::IcebergResolver::new(config.ballista_partition_sliceable_resolver());
     let mut iceberg =
         iceberg_datafusion::IcebergDataFusionConfig::from_config_or_default(config)
             .clone();
@@ -105,6 +108,7 @@ pub fn register_iceberg(mut state: SessionState) -> SessionState {
     *config = config
         .clone()
         .with_option_extension(iceberg)
+        .with_ballista_partition_sliceable_resolver(resolver)
         .with_ballista_logical_extension_codec(logical)
         .with_ballista_physical_extension_codec(physical);
     let catalogs = PinningCatalogList(state.catalog_list().clone());
