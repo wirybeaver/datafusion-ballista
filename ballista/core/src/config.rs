@@ -241,6 +241,13 @@ pub const BALLISTA_SHUFFLE_COLLECT_DISTINCT_COUNTS_PRECISION: &str =
 /// Enable joins that use provider-declared storage groups.
 pub const BALLISTA_STORAGE_PARTITION_JOIN: &str =
     "ballista.optimizer.storage_partition_join";
+/// Allow whole-partition regrouping for compatible storage layouts.
+pub const BALLISTA_STORAGE_PARTITION_JOIN_REGROUP: &str =
+    "ballista.optimizer.storage_partition_join_regroup";
+
+/// Minimum output partition count after storage regrouping.
+pub const BALLISTA_STORAGE_PARTITION_JOIN_MIN_PARTITIONS: &str =
+    "ballista.optimizer.storage_partition_join_min_partitions";
 
 /// Configuration key for the scheduler's per-task partition-slice cap.
 pub const BALLISTA_SCHEDULER_MAX_PARTITIONS_PER_TASK: &str =
@@ -308,8 +315,14 @@ use std::sync::LazyLock;
 
 static CONFIG_ENTRIES: LazyLock<HashMap<String, ConfigEntry>> = LazyLock::new(|| {
     let entries = vec![
+        ConfigEntry::new(BALLISTA_STORAGE_PARTITION_JOIN_MIN_PARTITIONS.to_string(),
+                         "Reject storage regrouping below this output partition count.".to_string(),
+                         DataType::UInt32, Some("1".to_string())),
         ConfigEntry::new(BALLISTA_STORAGE_PARTITION_JOIN.to_string(),
                          "Use provider-declared storage groups for compatible joins.".to_string(),
+                         DataType::Boolean, Some(false.to_string())),
+        ConfigEntry::new(BALLISTA_STORAGE_PARTITION_JOIN_REGROUP.to_string(),
+                         "Allow whole-partition regrouping for storage partition joins.".to_string(),
                          DataType::Boolean, Some(false.to_string())),
         ConfigEntry::new(BALLISTA_JOB_NAME.to_string(),
                          "Sets the job name that will appear in the web user interface for any submitted jobs".to_string(),
@@ -1151,6 +1164,16 @@ impl BallistaConfig {
         } else {
             None
         })
+    }
+
+    /// Whether storage joins can combine whole partitions.
+    pub fn storage_partition_join_regroup_enabled(&self) -> bool {
+        self.get_bool_setting(BALLISTA_STORAGE_PARTITION_JOIN_REGROUP)
+    }
+
+    /// Minimum partition count accepted after regrouping.
+    pub fn storage_partition_join_min_partitions(&self) -> usize {
+        self.get_usize_setting(BALLISTA_STORAGE_PARTITION_JOIN_MIN_PARTITIONS)
     }
 
     /// Whether scan files are pruned by statistics during planning and the

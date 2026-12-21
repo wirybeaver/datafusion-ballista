@@ -17,6 +17,9 @@
 
 //! A test-only modulo layout over Parquet groups.
 
+use crate::state::aqe::optimizer_rule::storage_join::{
+    statistics_for_files, with_group_statistics,
+};
 use async_trait::async_trait;
 use ballista_core::config::BallistaConfig;
 use datafusion::arrow::datatypes::SchemaRef;
@@ -226,38 +229,4 @@ impl TableProvider for BucketedParquetTable {
         .build();
         Ok(DataSourceExec::from_data_source(config))
     }
-}
-
-/// Attach row and byte estimates, sharing the zero-row statistics across empty buckets.
-fn with_group_statistics(groups: Vec<FileGroup>, schema: &SchemaRef) -> Vec<FileGroup> {
-    let empty = Arc::new(statistics_for_files(std::iter::empty(), schema));
-    groups
-        .into_iter()
-        .map(|group| {
-            let stats = if group.is_empty() {
-                Arc::clone(&empty)
-            } else {
-                Arc::new(statistics_for_files(group.iter(), schema))
-            };
-            group.with_statistics(stats)
-        })
-        .collect()
-}
-
-fn statistics_for_files<'a>(
-    files: impl Iterator<Item = &'a PartitionedFile>,
-    schema: &SchemaRef,
-) -> Statistics {
-    let rows = files.fold(Precision::Exact(0), |sum, file| {
-        let rows = file
-            .statistics
-            .as_ref()
-            .map(|s| s.num_rows)
-            .unwrap_or(Precision::Absent);
-        sum.add(&rows)
-    });
-    let mut statistics = Statistics::new_unknown(schema);
-    statistics.num_rows = rows;
-    statistics.calculate_total_byte_size(schema);
-    statistics
 }

@@ -16,6 +16,7 @@
 // under the License.
 
 use ballista_core::config::BallistaConfig;
+use ballista_core::execution_plans::plan_algebra::PartitionSliceableResolver;
 use datafusion::physical_plan::StatisticsArgs;
 use datafusion::physical_plan::statistics::StatisticsContext;
 use datafusion::{
@@ -92,6 +93,7 @@ impl PhysicalOptimizerRule for DelayJoinSelectionRule {
 
 #[derive(Debug, Default)]
 pub struct SelectJoinRule {
+    resolver: Option<Arc<dyn PartitionSliceableResolver>>,
     diagnostics: Option<super::StorageJoinDiagnostics>,
     plan_id_generator: Arc<AtomicUsize>,
 }
@@ -101,13 +103,16 @@ impl SelectJoinRule {
         SelectJoinRule {
             plan_id_generator,
             diagnostics: None,
+            resolver: None,
         }
     }
 
-    pub(crate) fn with_diagnostics(
+    pub(crate) fn with_storage_planning(
         mut self,
+        resolver: Option<Arc<dyn PartitionSliceableResolver>>,
         diagnostics: Option<super::StorageJoinDiagnostics>,
     ) -> Self {
+        self.resolver = resolver;
         self.diagnostics = diagnostics;
         self
     }
@@ -258,7 +263,11 @@ impl SelectJoinRule {
             return Ok(Transformed::no(node));
         }
 
-        let plan = match dynamic_join.to_actual_join(config, self.diagnostics.as_ref())? {
+        let plan = match dynamic_join.to_actual_join(
+            config,
+            self.diagnostics.as_ref(),
+            self.resolver.as_deref(),
+        )? {
             JoinSelectionAction::LateCollectLeft(hash_join_exec) => {
                 self.late_collect_left(hash_join_exec)?
             }

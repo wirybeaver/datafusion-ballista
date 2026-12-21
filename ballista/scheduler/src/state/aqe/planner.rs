@@ -35,6 +35,7 @@ use crate::state::distributed_explain::handle_explain_plan;
 use crate::state::execution_stage::StageOutput;
 use ballista_core::JobId;
 use ballista_core::execution_plans::ShuffleWriter;
+use ballista_core::execution_plans::plan_algebra::PartitionSliceableResolver;
 use ballista_core::extension::SessionConfigExt;
 use ballista_core::serde::scheduler::PartitionLocation;
 use datafusion::common;
@@ -271,6 +272,7 @@ impl AdaptivePlanner {
                 plan_id_generator.clone(),
                 replan_optimizers,
                 diagnostics,
+                ctx.copied_config().ballista_partition_sliceable_resolver(),
             ),
         )?;
         planner.adaptive_rules = rules;
@@ -339,6 +341,7 @@ impl AdaptivePlanner {
                 plan_id_generator.clone(),
                 replan_optimizers,
                 None,
+                ctx.copied_config().ballista_partition_sliceable_resolver(),
             ),
         )?;
         planner.adaptive_rules = rules;
@@ -389,7 +392,14 @@ impl AdaptivePlanner {
                 .unwrap_or_default();
             copy.session_state = Self::create_session_state(
                 SessionStateBuilder::from(self.session_state.clone()),
-                Self::default_optimizers_with(Arc::clone(&plan_ids), replan_rules, None),
+                Self::default_optimizers_with(
+                    Arc::clone(&plan_ids),
+                    replan_rules,
+                    None,
+                    self.session_state
+                        .config()
+                        .ballista_partition_sliceable_resolver(),
+                ),
             );
             copy.plan_id_generator = Some(plan_ids);
         }
@@ -897,7 +907,7 @@ impl AdaptivePlanner {
     pub(super) fn default_optimizers(
         plan_id_generator: Arc<AtomicUsize>,
     ) -> Vec<PhysicalOptimizerRuleRef> {
-        Self::default_optimizers_with(plan_id_generator, vec![], None)
+        Self::default_optimizers_with(plan_id_generator, vec![], None, None)
     }
 
     /// The default rules, followed by an embedder's `replan_rules`.
@@ -905,6 +915,7 @@ impl AdaptivePlanner {
         plan_id_generator: Arc<AtomicUsize>,
         replan_rules: Vec<PhysicalOptimizerRuleRef>,
         diagnostics: Option<StorageJoinDiagnostics>,
+        resolver: Option<Arc<dyn PartitionSliceableResolver>>,
     ) -> Vec<PhysicalOptimizerRuleRef> {
         let mut physical_optimizers: Vec<PhysicalOptimizerRuleRef> = vec![
             // Must run first: the rules below rewrite union branches independently,
@@ -914,7 +925,7 @@ impl AdaptivePlanner {
             Arc::new(PropagateEmptyExecRule::default()),
             Arc::new(
                 SelectJoinRule::new(plan_id_generator.clone())
-                    .with_diagnostics(diagnostics),
+                    .with_storage_planning(resolver, diagnostics),
             ),
         ];
 
