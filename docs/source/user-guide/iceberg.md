@@ -25,13 +25,8 @@ The `ballista-iceberg` crate (`integrations/iceberg`) lets Ballista scan
 codecs that send Iceberg tables and scans between the client, the scheduler and
 the executors.
 
-The crate is not published yet. It depends on unreleased revisions of
-iceberg-datafusion and iceberg-rust, and needs Rust 1.95. It is its own
-workspace, with its own `Cargo.lock` and CI, outside Ballista's, and depends
-on a pinned commit of Ballista rather than the crates beside it, so a
-DataFusion upgrade in Ballista that iceberg-rust doesn't support yet doesn't
-block Ballista's build or release. Build and test it from
-`integrations/iceberg`.
+This integration uses DataFusion 56 and the Ballista crates in the same
+checkout. It has a separate Cargo workspace and lockfile in `integrations/iceberg`.
 
 Iceberg support is experimental. Its behavior and API may change.
 
@@ -54,23 +49,12 @@ let state = SessionStateBuilder::new()
     .build();
 let ctx = SessionContext::standalone_with_state(register_iceberg(state)).await?;
 
-ctx.register_catalog("rest", Arc::new(IcebergCatalogProvider::try_new(catalog).await?));
+ctx.register_catalog("rest", Arc::new(IcebergCatalogProvider::catalog_builder(catalog).build().await?));
 ctx.sql("SELECT * FROM rest.ns.t").await?.show().await?;
 ```
 
-A single table registered as an `IcebergCatalogTableProvider` works the same
-way. Either kind reads the table's latest version in each query.
-
-For time travel, register an `IcebergStaticTableProvider`, which keeps one
-version: `IcebergStaticTableProvider::try_new_from_table_snapshot(table, snapshot_id)`.
-
-The example registers both on a table in a temporary local warehouse, and shows
-a commit reaching the live table but not the static one:
-
-```shell
-cd integrations/iceberg
-cargo run --example standalone-iceberg-scan
-```
+For a single live table, use `IcebergTableProvider::from_catalog(catalog, ident)`.
+For a historical snapshot use `IcebergTableProvider::from_table(table, Some(snapshot_id))`.
 
 ## SQL clients
 
@@ -82,7 +66,7 @@ feature), which also adds the Iceberg codecs:
 ```rust
 use ballista_iceberg::SchedulerConfigExt;
 
-let rest = IcebergCatalogProvider::try_new(catalog).await?;
+let rest = IcebergCatalogProvider::catalog_builder(catalog).build().await?;
 let config = SchedulerConfig::default()
     .with_flight_sql(true)
     .with_iceberg([("rest", Arc::new(rest) as _)]);
@@ -116,11 +100,9 @@ Metadata files never change, so every node rebuilds exactly that version.
   once, so every scan of it, such as each side of a self-join, reads that
   version, and each new query reads the latest one.
 - **A static table** is sent as the version it holds.
-- **A scan** is sent as the version the scheduler planned it against.
-
-Only the location is sent, not the metadata, so a plan's size doesn't grow
-with the table's history. Each node reads a version's metadata file when it
-first rebuilds it, and keeps up to 16 rebuilt versions.
+- **A scan** carries the file tasks planned for the pinned snapshot, including
+  the projected columns and predicates. The scheduler lists files during
+  planning. Serialized task size grows with the files assigned to the task.
 
 Only the node that plans a query talks to a catalog: the client, or the
 scheduler for SQL clients. Executors never need catalog configuration.
@@ -142,9 +124,7 @@ and executors must all set the same codecs in the same order.
   on Ballista yet".
 - **No metadata tables.** Tables such as `t$snapshots` can't be sent to the
   scheduler yet.
-- **One task per scan.** Iceberg scans do not split into partitions yet, so one
-  executor reads the whole table. Operators after the first shuffle still run
-  in parallel. A scan reporting more than one partition fails to encode.
+- **One task per scan.** Each scan assigns all of its files to one partition.
 - **No encrypted tables.** A table with `encryption.key-id` set fails to load
   on the scheduler and executors, which have no key management client.
 - **Storage credentials travel in plain text.** Each table's serialized
@@ -162,6 +142,3 @@ and executors must all set the same codecs in the same order.
 - **`ctx.catalog(name)` returns a wrapper.** `register_iceberg` wraps each
   catalog to pin its tables, so the result doesn't downcast to the type you
   registered. Keep the `Arc` you registered to reach it.
-- **A mounted catalog lists its tables once.** `IcebergCatalogProvider` reads
-  the table names when it is built, so a table created afterwards isn't
-  visible until the catalog is mounted again.

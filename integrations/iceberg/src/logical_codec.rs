@@ -29,7 +29,7 @@ use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{Extension, LogicalPlan};
 use datafusion_proto::logical_plan::LogicalExtensionCodec;
 use iceberg_datafusion::metadata::IcebergMetadataTableProvider;
-use iceberg_datafusion::{IcebergCatalogTableProvider, IcebergStaticTableProvider};
+use iceberg_datafusion::{IcebergTableProvider, IcebergTableSource};
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::PinnedTable;
@@ -41,7 +41,7 @@ struct ProviderWire {
     snapshot_id: Option<i64>,
 }
 
-/// A [`LogicalExtensionCodec`] for [`IcebergStaticTableProvider`] and
+/// A [`LogicalExtensionCodec`] for [`IcebergTableProvider`] and
 /// catalog-backed tables pinned by [`register_iceberg`]. It fails on anything
 /// else, so compose it after other codecs with
 /// [`ComposedLogicalExtensionCodec`], as [`register_iceberg`] does.
@@ -99,23 +99,24 @@ impl LogicalExtensionCodec for IcebergLogicalCodec {
         node: Arc<dyn TableProvider>,
         buf: &mut Vec<u8>,
     ) -> Result<()> {
-        let payload = if let Some(provider) =
-            node.downcast_ref::<IcebergStaticTableProvider>()
+        let payload = if let Some(provider) = node.downcast_ref::<IcebergTableProvider>()
         {
-            ProviderWire {
-                table: TableWire::new(provider.table())?,
-                snapshot_id: provider.snapshot_id(),
+            match provider.source() {
+                IcebergTableSource::Static { table, snapshot_id } => ProviderWire {
+                    table: TableWire::new(table)?,
+                    snapshot_id: *snapshot_id,
+                },
+                IcebergTableSource::Catalog { .. } => {
+                    return exec_err!(
+                        "Iceberg table {table_ref} is catalog-backed but wasn't pinned to a version: build the client's session with ballista_iceberg::register_iceberg"
+                    );
+                }
             }
         } else if let Some(pinned) = node.downcast_ref::<PinnedTable>() {
             ProviderWire {
                 table: TableWire::new(&pinned.table)?,
                 snapshot_id: pinned.snapshot_id,
             }
-        } else if node.is::<IcebergCatalogTableProvider>() {
-            return exec_err!(
-                "Iceberg table {table_ref} is catalog-backed but wasn't pinned to a \
-                 version: build the client's session with ballista_iceberg::register_iceberg"
-            );
         } else if node.is::<IcebergMetadataTableProvider>() {
             return not_impl_err!(
                 "Iceberg metadata table {table_ref} isn't supported on Ballista yet"

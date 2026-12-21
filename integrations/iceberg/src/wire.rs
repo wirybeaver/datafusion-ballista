@@ -33,7 +33,7 @@ use tokio::runtime::{Handle, RuntimeFlavor};
 
 /// Runs the codecs' I/O and owns the tables they rebuild: Iceberg plans scans on
 /// a table's runtime, which must outlive the table, and a codec's caller may not.
-static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+pub(crate) static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
         .thread_name("ballista-iceberg")
         .enable_all()

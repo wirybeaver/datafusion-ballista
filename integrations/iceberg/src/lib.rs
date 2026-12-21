@@ -19,9 +19,8 @@
 //!
 //! This crate is experimental. Its behavior and API may change.
 //!
-//! Ballista sends plans between nodes as bytes, so these codecs send each Iceberg
-//! table and scan as one version of the table, which any node can rebuild
-//! without a catalog. A catalog-backed table is sent as the version its catalog
+//! Ballista pins each table version and sends executors the file tasks for
+//! their partitions. A catalog-backed table is sent as the version its catalog
 //! served when the query was planned, a static one as the version it holds.
 //! Only the node that plans a query talks to a catalog: the client, or, for
 //! Flight SQL clients, a scheduler readied with `SchedulerConfigExt` (the
@@ -45,7 +44,7 @@
 //!     .build();
 //! let ctx = SessionContext::standalone_with_state(register_iceberg(state)).await?;
 //!
-//! ctx.register_catalog("rest", Arc::new(IcebergCatalogProvider::try_new(catalog).await?));
+//! ctx.register_catalog("rest", Arc::new(IcebergCatalogProvider::catalog_builder(catalog).build().await?));
 //! ctx.sql("SELECT * FROM rest.ns.t").await?.show().await?;
 //! # Ok(())
 //! # }
@@ -60,9 +59,6 @@
 //!   the version from when it was planned.
 //! - No encrypted tables.
 //! - Storage credentials travel in plain text.
-//! - A `UNION` or `UNION ALL` can fail, or with an `ORDER BY` return rows more
-//!   than once, when the adaptive planner splits its stage between tasks.
-//!   Disabling the adaptive planner avoids it.
 
 mod catalog;
 #[cfg(feature = "executor")]
@@ -98,12 +94,17 @@ pub fn register_iceberg(mut state: SessionState) -> SessionState {
         return state;
     }
     let config = state.config_mut();
+    let mut iceberg =
+        iceberg_datafusion::IcebergDataFusionConfig::from_config_or_default(config)
+            .clone();
+    iceberg.execution.eager_file_planning = true;
     let logical =
         IcebergLogicalCodec::after(Some(config.ballista_logical_extension_codec()));
     let physical =
-        IcebergPhysicalCodec::after(Some(config.ballista_physical_extension_codec()));
+        crate::physical_codec::after(Some(config.ballista_physical_extension_codec()));
     *config = config
         .clone()
+        .with_option_extension(iceberg)
         .with_ballista_logical_extension_codec(logical)
         .with_ballista_physical_extension_codec(physical);
     let catalogs = PinningCatalogList(state.catalog_list().clone());

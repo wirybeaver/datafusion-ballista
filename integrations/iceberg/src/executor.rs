@@ -19,7 +19,7 @@
 
 use ballista_executor::executor_process::ExecutorProcessConfig;
 
-use crate::{IcebergLogicalCodec, IcebergPhysicalCodec};
+use crate::IcebergLogicalCodec;
 
 /// Readies an [`ExecutorProcessConfig`] for Iceberg.
 pub trait ExecutorProcessConfigExt {
@@ -30,7 +30,7 @@ pub trait ExecutorProcessConfigExt {
 impl ExecutorProcessConfigExt for ExecutorProcessConfig {
     fn with_iceberg(mut self) -> Self {
         let logical = IcebergLogicalCodec::after(self.override_logical_codec.take());
-        let physical = IcebergPhysicalCodec::after(self.override_physical_codec.take());
+        let physical = crate::physical_codec::after(self.override_physical_codec.take());
         self.override_logical_codec = Some(logical);
         self.override_physical_codec = Some(physical);
         self
